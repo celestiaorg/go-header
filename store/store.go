@@ -62,7 +62,9 @@ type Store[H header.Header[H]] struct {
 	pending *batch[H]
 	// syncCh is a channel used to synchronize writes
 	syncCh chan chan struct{}
-	cancel context.CancelFunc
+	// cancel stops head and tail lookups, cancelFlush stops flush retries
+	cancel      context.CancelFunc
+	cancelFlush context.CancelFunc
 
 	onDeleteMu sync.Mutex
 	onDelete   []func(context.Context, uint64) error
@@ -137,10 +139,12 @@ func (s *Store[H]) Start(ctx context.Context) error {
 		return fmt.Errorf("header/store: initializing: %w", err)
 	}
 
+	//nolint:gosec // G118 - cancelFlush is called in Stop
+	flushCtx, cancelFlush := context.WithCancel(context.Background())
 	//nolint:gosec // G118 - cancel is called in Stop
-	ctx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
-	go s.flushLoop(ctx)
+	ctx, cancel := context.WithCancel(flushCtx)
+	s.cancel, s.cancelFlush = cancel, cancelFlush
+	go s.flushLoop(ctx, flushCtx)
 	return nil
 }
 
@@ -157,6 +161,8 @@ func (s *Store[H]) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	// the final flush retries until it succeeds or ctx is done
+	defer s.cancelFlush()
 	// wait till it is done writing
 	select {
 	case <-s.writesDn:
@@ -445,7 +451,8 @@ func (s *Store[H]) Append(ctx context.Context, headers ...H) error {
 // This way writes are controlled and manageable from one place allowing
 // (1) Appends not to be blocked on long disk IO writes and underlying DB compactions
 // (2) Batching header writes
-func (s *Store[H]) flushLoop(ctx context.Context) {
+// Failed writes are retried until flushCtx is canceled.
+func (s *Store[H]) flushLoop(ctx, flushCtx context.Context) {
 	defer close(s.writesDn)
 
 	flush := func(headers []H) {
@@ -469,7 +476,7 @@ func (s *Store[H]) flushLoop(ctx context.Context) {
 		toFlush := s.pending.GetAll()
 
 		for i := 0; ; i++ {
-			err := s.flush(ctx, toFlush...)
+			err := s.flush(flushCtx, toFlush...)
 			if err == nil {
 				break
 			}
@@ -480,7 +487,12 @@ func (s *Store[H]) flushLoop(ctx context.Context) {
 
 			const maxRetrySleep = time.Second
 			sleep := min(10*time.Duration(i+1)*time.Millisecond, maxRetrySleep)
-			time.Sleep(sleep)
+			select {
+			case <-time.After(sleep):
+			case <-flushCtx.Done():
+				log.Errorw("dropping header batch", "from", from, "to", to, "err", flushCtx.Err())
+				return
+			}
 		}
 
 		s.metrics.flush(ctx, time.Since(startTime), s.pending.Len(), false)

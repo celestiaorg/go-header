@@ -1697,3 +1697,74 @@ func TestStore_DeleteRange_PartialDelete(t *testing.T) {
 		}
 	})
 }
+
+// TestStore_StopFlushesPendingAfterFailures ensures Stop keeps retrying the final flush
+// until it succeeds, so pending headers are not dropped.
+func TestStore_StopFlushesPendingAfterFailures(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	t.Cleanup(cancel)
+
+	suite := headertest.NewTestSuite(t)
+	ds := &failingBatchDatastore{Batching: sync.MutexWrap(datastore.NewMapDatastore())}
+	store, err := NewStore[*headertest.DummyHeader](ds)
+	require.NoError(t, err)
+	require.NoError(t, store.Start(ctx))
+
+	in := suite.GenDummyHeaders(10)
+	require.NoError(t, store.Append(ctx, in...))
+	require.NoError(t, store.Sync(ctx))
+
+	ds.fail.Store(true)
+	time.AfterFunc(100*time.Millisecond, func() { ds.fail.Store(false) })
+	require.NoError(t, store.Stop(ctx))
+
+	reopened, err := NewStore[*headertest.DummyHeader](ds)
+	require.NoError(t, err)
+	require.NoError(t, reopened.Start(ctx))
+	t.Cleanup(func() { require.NoError(t, reopened.Stop(ctx)) })
+
+	head, err := reopened.Head(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, in[len(in)-1].Hash(), head.Hash())
+}
+
+// TestStore_StopAbortsFailingFlush ensures the flush retries stop once the Stop context is done.
+func TestStore_StopAbortsFailingFlush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	t.Cleanup(cancel)
+
+	suite := headertest.NewTestSuite(t)
+	ds := &failingBatchDatastore{Batching: sync.MutexWrap(datastore.NewMapDatastore())}
+	store, err := NewStore[*headertest.DummyHeader](ds)
+	require.NoError(t, err)
+	require.NoError(t, store.Start(ctx))
+	require.NoError(t, store.Append(ctx, suite.GenDummyHeaders(10)...))
+	require.NoError(t, store.Sync(ctx))
+
+	ds.fail.Store(true)
+	stopCtx, stopCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	t.Cleanup(stopCancel)
+	require.ErrorIs(t, store.Stop(stopCtx), context.DeadlineExceeded)
+
+	select {
+	case <-store.writesDn:
+	case <-time.After(time.Second):
+		t.Fatal("flushLoop kept retrying after Stop returned")
+	}
+}
+
+// failingBatchDatastore fails Batch while fail is set or the context is done.
+type failingBatchDatastore struct {
+	datastore.Batching
+	fail atomic.Bool
+}
+
+func (ds *failingBatchDatastore) Batch(ctx context.Context) (datastore.Batch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ds.fail.Load() {
+		return nil, errors.New("batch failed")
+	}
+	return ds.Batching.Batch(ctx)
+}
