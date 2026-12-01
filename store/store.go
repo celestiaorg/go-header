@@ -27,6 +27,8 @@ var (
 	defaultStorePrefix = datastore.NewKey("headers")
 	// errStoppedStore is returned for attempted operations on a stopped store
 	errStoppedStore = errors.New("stopped store")
+	// errDroppedBatch is returned by Stop when pending headers were dropped before being written
+	errDroppedBatch = errors.New("dropped header batch")
 )
 
 // Store implements the Store interface for Headers over Datastore.
@@ -65,6 +67,8 @@ type Store[H header.Header[H]] struct {
 	// cancel stops head and tail lookups, cancelFlush stops flush retries
 	cancel      context.CancelFunc
 	cancelFlush context.CancelFunc
+	// flushErr is set by flushLoop before it closes writesDn
+	flushErr error
 
 	onDeleteMu sync.Mutex
 	onDelete   []func(context.Context, uint64) error
@@ -132,6 +136,7 @@ func (s *Store[H]) Start(ctx context.Context) error {
 	select {
 	case <-s.writesDn:
 		s.writesDn = make(chan struct{})
+		s.flushErr = nil
 	default:
 	}
 
@@ -154,15 +159,18 @@ func (s *Store[H]) Stop(ctx context.Context) error {
 		return errStoppedStore
 	default:
 	}
+	// the final flush retries until it succeeds or ctx is done,
+	// and a timed out Stop must cancel the retries even if it never signaled flushLoop
+	defer s.cancelFlush()
 	// signal to prevent further writes to Store
 	select {
 	case s.writes <- nil:
 		s.cancel()
+	case <-s.writesDn:
+		// flushLoop already exited after dropping a batch
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	// the final flush retries until it succeeds or ctx is done
-	defer s.cancelFlush()
 	// wait till it is done writing
 	select {
 	case <-s.writesDn:
@@ -172,7 +180,7 @@ func (s *Store[H]) Stop(ctx context.Context) error {
 
 	// cleanup caches
 	s.deinit()
-	return s.metrics.Close()
+	return errors.Join(s.flushErr, s.metrics.Close())
 }
 
 // Sync ensures all pending writes are synchronized. It blocks until the operation completes or fails.
@@ -451,11 +459,11 @@ func (s *Store[H]) Append(ctx context.Context, headers ...H) error {
 // This way writes are controlled and manageable from one place allowing
 // (1) Appends not to be blocked on long disk IO writes and underlying DB compactions
 // (2) Batching header writes
-// Failed writes are retried until flushCtx is canceled.
+// Failed writes are retried until flushCtx is canceled, then the batch is dropped and flushLoop exits.
 func (s *Store[H]) flushLoop(ctx, flushCtx context.Context) {
 	defer close(s.writesDn)
 
-	flush := func(headers []H) {
+	flush := func(headers []H) bool {
 		s.ensureInit(headers)
 		// add headers to the pending and ensure they are accessible
 		s.pending.Append(headers...)
@@ -469,7 +477,7 @@ func (s *Store[H]) flushLoop(ctx, flushCtx context.Context) {
 		// don't flush and continue if pending batch is not grown enough,
 		// and Store is not stopping(headers == nil)
 		if s.pending.Len() < s.Params.WriteBatchSize && headers != nil {
-			return
+			return true
 		}
 
 		startTime := time.Now()
@@ -491,13 +499,16 @@ func (s *Store[H]) flushLoop(ctx, flushCtx context.Context) {
 			case <-time.After(sleep):
 			case <-flushCtx.Done():
 				log.Errorw("dropping header batch", "from", from, "to", to, "err", flushCtx.Err())
-				return
+				s.pending.Reset()
+				s.flushErr = errDroppedBatch
+				return false
 			}
 		}
 
 		s.metrics.flush(ctx, time.Since(startTime), s.pending.Len(), false)
 		// reset pending
 		s.pending.Reset()
+		return true
 	}
 
 	for {
@@ -506,9 +517,8 @@ func (s *Store[H]) flushLoop(ctx, flushCtx context.Context) {
 			for {
 				select {
 				case headers := <-s.writes:
-					flush(headers)
-					if headers == nil {
-						// a signal to stop
+					if !flush(headers) || headers == nil {
+						// a signal to stop or the batch was dropped
 						return
 					}
 					continue
@@ -519,9 +529,8 @@ func (s *Store[H]) flushLoop(ctx, flushCtx context.Context) {
 				break
 			}
 		case headers := <-s.writes:
-			flush(headers)
-			if headers == nil {
-				// a signal to stop
+			if !flush(headers) || headers == nil {
+				// a signal to stop or the batch was dropped
 				return
 			}
 		}
