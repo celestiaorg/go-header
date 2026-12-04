@@ -18,3 +18,9 @@ updates:
     open-pull-requests-limit: 10
     labels:
       - dependencies
+    ignore:
+      # The module proxy still serves a legacy pre-modules tag,
+      # v6.0.23+incompatible, which Dependabot picks as "latest" and then
+      # fails to resolve. Any v2+ under this module path is +incompatible.
+      - dependency-name: github.com/libp2p/go-libp2p
+        versions: [">= 2.0.0"]
