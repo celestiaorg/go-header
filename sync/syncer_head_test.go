@@ -81,7 +81,9 @@ func TestSyncer_HeadTracing(t *testing.T) {
 	}
 	assert.Equal(t, codes.Ok, networkSpan.Status().Code)
 	assert.Equal(t, codes.Ok, spanByName(t, spans, "subjective-tail").Status().Code)
-	assert.Equal(t, codes.Error, spanByName(t, spans, "incoming-network-head").Status().Code)
+	incomingSpan := spanWithEvent(t, spans, "head-already-known")
+	assert.Equal(t, "incoming-network-head", incomingSpan.Name())
+	assert.Equal(t, codes.Ok, incomingSpan.Status().Code)
 	assert.Equal(t, codes.Ok, spanByName(t, spans, "local-head").Status().Code)
 }
 

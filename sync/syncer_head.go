@@ -66,6 +66,11 @@ func (s *Syncer[H]) Head(ctx context.Context, _ ...header.HeadOption[H]) (head H
 	// it doesn't matter for the caller setting succeeds or not
 	incomingCtx, incomingSpan := tracerSync.Start(ctx, "incoming-network-head")
 	incomingErr := s.incomingNetworkHead(incomingCtx, netHead)
+	if errors.Is(incomingErr, header.ErrKnownHeader) {
+		// networkHead already set netHead locally, so a known header is the expected outcome.
+		incomingSpan.AddEvent("head-already-known")
+		incomingErr = nil
+	}
 	setSpanStatus(incomingSpan, incomingErr)
 	incomingSpan.End()
 	// so return whatever is the current highest head
