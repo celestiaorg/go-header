@@ -29,6 +29,7 @@ var tracerSession = otel.Tracer("header/p2p-session")
 var (
 	errEmptyResponse   = errors.New("empty response")
 	errUnexpectedRange = errors.New("response does not start at the requested height")
+	errTooManyHeaders  = errors.New("response has more headers than requested")
 )
 
 // emptyResponseRequeueDelay is how long a still connected peer that responded with nothing
@@ -366,6 +367,16 @@ func (s *session[H]) processResponses(
 			err = fmt.Errorf("PANIC processing responses: %s", r)
 		}
 	}()
+
+	// the remaining amount is computed from the response length, so it must not exceed the request
+	if uint64(len(responses)) > req.Amount {
+		return nil, fmt.Errorf(
+			"%w: requested %d, got %d",
+			errTooManyHeaders,
+			req.Amount,
+			len(responses),
+		)
+	}
 
 	hdrs, err := processResponses[H](responses)
 	if err != nil {
