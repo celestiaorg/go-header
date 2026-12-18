@@ -336,3 +336,55 @@ func TestSyncer_TailInitialization(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncer_FindTailHeight(t *testing.T) {
+	const blockTime = 10 * time.Second
+	const pruningWindow = 2 * blockTime
+	base := time.Unix(0, 0).UTC()
+
+	tests := []struct {
+		name       string
+		offsets    []time.Duration
+		wantHeight uint64
+	}{
+		{
+			// A long early gap makes extrapolation from the old tail overshoot the head.
+			name:       "estimates_from_head_after_long_gap",
+			offsets:    []time.Duration{0, 50, 60, 70, 80},
+			wantHeight: 3,
+		},
+		{
+			// The estimate lands at height 2, but the cutoff lies between heights 3 and 4.
+			name:       "advances_to_first_header_after_cutoff",
+			offsets:    []time.Duration{0, 9, 18, 29, 39},
+			wantHeight: 4,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			localStore := headertest.NewStore[*headertest.DummyHeader](t, nil, 0)
+			headers := make([]*headertest.DummyHeader, len(tt.offsets))
+			for i, offset := range tt.offsets {
+				headers[i] = &headertest.DummyHeader{
+					HeightI:   uint64(i + 1),
+					Timestamp: base.Add(offset * time.Second),
+				}
+			}
+			require.NoError(t, localStore.Append(ctx, headers...))
+
+			syncer, err := NewSyncer(
+				localStore,
+				localStore,
+				headertest.NewDummySubscriber(),
+				WithBlockTime(blockTime),
+				WithPruningWindow(pruningWindow),
+			)
+			require.NoError(t, err)
+
+			height, err := syncer.findTailHeight(ctx, headers[0], headers[len(headers)-1])
+			require.NoError(t, err)
+			require.Equal(t, tt.wantHeight, height)
+		})
+	}
+}
