@@ -615,7 +615,11 @@ func (s *Store[H]) advanceHead(ctx context.Context) {
 	if changed {
 		s.contiguousHead.Store(&newHead)
 		s.heightSub.SetHeight(newHead.Height())
-		log.Infow("new head", "height", newHead.Height(), "hash", newHead.Hash())
+		log.Infow("new head",
+			"height", newHead.Height(),
+			"hash", newHead.Hash(),
+			"block_time", newHead.Time(),
+		)
 		s.metrics.newHead(newHead.Height())
 	}
 }
