@@ -174,3 +174,32 @@ func TestHeightSubCancellation(t *testing.T) {
 	// ensure we don't have any active subscriptions
 	assert.Len(t, hs.heightSubs, 0)
 }
+
+func TestHeightSubInitNotifiesExactHeight(t *testing.T) {
+	hs := newHeightSub()
+
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		done <- hs.Wait(ctx, 10)
+	}()
+
+	// Wait briefly until goroutine registers in heightSubs
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		hs.heightSubsLk.Lock()
+		_, registered := hs.heightSubs[10]
+		hs.heightSubsLk.Unlock()
+		if registered {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	hs.Init(10)
+
+	if err := <-done; err != nil {
+		t.Fatalf("expected Wait(10) to be notified by Init(10), got %v", err)
+	}
+}

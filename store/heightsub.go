@@ -40,7 +40,7 @@ func (hs *heightSub) Init(height uint64) {
 	defer hs.heightSubsLk.Unlock()
 
 	for h := range hs.heightSubs {
-		if h < height {
+		if h <= height {
 			hs.notify(h, true)
 		}
 	}
