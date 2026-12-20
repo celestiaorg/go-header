@@ -2,6 +2,8 @@ module github.com/celestiaorg/go-header
 
 go 1.26.6
 
+toolchain go1.26.12
+
 // History unavailable and was rewritten DO NOT USE
 retract v0.1.0
 
