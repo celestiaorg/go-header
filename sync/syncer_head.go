@@ -263,7 +263,11 @@ func (s *Syncer[H]) setLocalHead(ctx context.Context, netHead H) {
 	// and if valid, set it as new subjective head
 	s.pending.Add(netHead)
 	s.wantSync()
-	log.Infow("new network head", "height", netHead.Height(), "hash", netHead.Hash())
+	log.Infow("new network head",
+		"height", netHead.Height(),
+		"hash", netHead.Hash(),
+		"block_time", netHead.Time(),
+	)
 }
 
 // incomingNetworkHead processes new potential network heads.
