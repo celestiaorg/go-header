@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"math/rand"
 	stdsync "sync"
 	"sync/atomic"
@@ -1696,4 +1697,150 @@ func TestStore_DeleteRange_PartialDelete(t *testing.T) {
 			assert.False(t, has, "height %d should be deleted", h)
 		}
 	})
+}
+
+// TestStore_StopFlushesPendingAfterFailures ensures Stop keeps retrying the final flush
+// until it succeeds, so pending headers are not dropped.
+func TestStore_StopFlushesPendingAfterFailures(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	t.Cleanup(cancel)
+
+	suite := headertest.NewTestSuite(t)
+	ds := &failingBatchDatastore{Batching: sync.MutexWrap(datastore.NewMapDatastore())}
+	store, err := NewStore[*headertest.DummyHeader](ds)
+	require.NoError(t, err)
+	require.NoError(t, store.Start(ctx))
+
+	in := suite.GenDummyHeaders(10)
+	require.NoError(t, store.Append(ctx, in...))
+	require.NoError(t, store.Sync(ctx))
+
+	const failures = 3
+	ds.failures.Store(failures)
+	require.NoError(t, store.Stop(ctx))
+	assert.EqualValues(t, failures+1, ds.calls.Load())
+
+	reopened, err := NewStore[*headertest.DummyHeader](ds)
+	require.NoError(t, err)
+	require.NoError(t, reopened.Start(ctx))
+	t.Cleanup(func() { require.NoError(t, reopened.Stop(ctx)) })
+
+	head, err := reopened.Head(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, in[len(in)-1].Hash(), head.Hash())
+}
+
+// TestStore_StopAbortsFailingFlush ensures the flush retries stop once the Stop context is done
+// and the dropped headers are no longer served from pending.
+func TestStore_StopAbortsFailingFlush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	t.Cleanup(cancel)
+
+	suite := headertest.NewTestSuite(t)
+	ds := &failingBatchDatastore{Batching: sync.MutexWrap(datastore.NewMapDatastore())}
+	store, err := NewStore[*headertest.DummyHeader](ds)
+	require.NoError(t, err)
+	require.NoError(t, store.Start(ctx))
+	in := suite.GenDummyHeaders(10)
+	require.NoError(t, store.Append(ctx, in...))
+	require.NoError(t, store.Sync(ctx))
+
+	ds.failures.Store(math.MaxInt64)
+	stopCtx, stopCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	t.Cleanup(stopCancel)
+	require.ErrorIs(t, store.Stop(stopCtx), context.DeadlineExceeded)
+
+	select {
+	case <-store.writesDn:
+	case <-time.After(time.Second):
+		t.Fatal("flushLoop kept retrying after Stop returned")
+	}
+
+	_, err = store.Get(ctx, in[len(in)-1].Hash())
+	require.ErrorIs(t, err, header.ErrNotFound)
+}
+
+// TestStore_StopTimeoutOnFullQueueAbortsFlush ensures a Stop that times out before it can
+// signal flushLoop still stops the flush retries.
+func TestStore_StopTimeoutOnFullQueueAbortsFlush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	t.Cleanup(cancel)
+
+	suite := headertest.NewTestSuite(t)
+	ds := &failingBatchDatastore{Batching: sync.MutexWrap(datastore.NewMapDatastore())}
+	ds.failures.Store(math.MaxInt64)
+	store, err := NewStore[*headertest.DummyHeader](ds, WithWriteBatchSize(1))
+	require.NoError(t, err)
+	require.NoError(t, store.Start(ctx))
+
+	// the first header gets stuck in flush retries and the rest fill the writes queue
+	appendsDn := make(chan struct{})
+	go func() {
+		defer close(appendsDn)
+		for _, h := range suite.GenDummyHeaders(cap(store.writes) + 2) {
+			if err := store.Append(ctx, h); err != nil {
+				return
+			}
+		}
+	}()
+	require.Eventually(t, func() bool {
+		return len(store.writes) == cap(store.writes)
+	}, time.Second, time.Millisecond)
+
+	stopCtx, stopCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	t.Cleanup(stopCancel)
+	require.ErrorIs(t, store.Stop(stopCtx), context.DeadlineExceeded)
+
+	select {
+	case <-store.writesDn:
+	case <-time.After(time.Second):
+		t.Fatal("flushLoop kept retrying after Stop returned")
+	}
+	<-appendsDn
+}
+
+// TestStore_ConcurrentStopReportsDroppedBatch ensures Stop returns an error when the final flush
+// was dropped because another Stop call timed out.
+func TestStore_ConcurrentStopReportsDroppedBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	t.Cleanup(cancel)
+
+	suite := headertest.NewTestSuite(t)
+	ds := &failingBatchDatastore{Batching: sync.MutexWrap(datastore.NewMapDatastore())}
+	store, err := NewStore[*headertest.DummyHeader](ds)
+	require.NoError(t, err)
+	require.NoError(t, store.Start(ctx))
+	require.NoError(t, store.Append(ctx, suite.GenDummyHeaders(10)...))
+	require.NoError(t, store.Sync(ctx))
+
+	ds.failures.Store(math.MaxInt64)
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- store.Stop(ctx) }()
+	// wait until the final flush is being retried
+	require.Eventually(t, func() bool {
+		return ds.calls.Load() > 1
+	}, time.Second, time.Millisecond)
+
+	stopCtx, stopCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	t.Cleanup(stopCancel)
+	require.ErrorIs(t, store.Stop(stopCtx), context.DeadlineExceeded)
+	require.ErrorIs(t, <-stopErr, errDroppedBatch)
+}
+
+// failingBatchDatastore fails the first failures Batch calls and any call with a done context.
+type failingBatchDatastore struct {
+	datastore.Batching
+	failures atomic.Int64
+	calls    atomic.Int64
+}
+
+func (ds *failingBatchDatastore) Batch(ctx context.Context) (datastore.Batch, error) {
+	ds.calls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ds.failures.Add(-1) >= 0 {
+		return nil, errors.New("batch failed")
+	}
+	return ds.Batching.Batch(ctx)
 }
