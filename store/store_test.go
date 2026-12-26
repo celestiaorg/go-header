@@ -1400,6 +1400,77 @@ func TestStore_DeleteRange_LargeRange(t *testing.T) {
 	}
 }
 
+// TestStore_DeleteRange_ParallelMissing ensures parallel deletion treats missing headers
+// as already deleted, like the sequential one does.
+func TestStore_DeleteRange_ParallelMissing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
+	t.Cleanup(cancel)
+
+	// [failAt:to) is still large enough to be deleted in parallel on retry
+	const failAt = 50
+	to := failAt + deleteRangeParallelThreshold
+
+	newStore := func(t *testing.T) *Store[*headertest.DummyHeader] {
+		suite := headertest.NewTestSuite(t)
+		ds := sync.MutexWrap(datastore.NewMapDatastore())
+		store := NewTestStore(t, ctx, ds, suite.Head(), WithWriteBatchSize(100))
+		require.NoError(t, store.Append(ctx, suite.GenDummyHeaders(int(to)+10)...))
+		require.NoError(t, store.Sync(ctx))
+		return store
+	}
+
+	requireTail := func(t *testing.T, store *Store[*headertest.DummyHeader], height uint64) {
+		tail, err := store.Tail(ctx)
+		require.NoError(t, err)
+		require.Equal(t, height, tail.Height())
+	}
+
+	t.Run("last header is missing", func(t *testing.T) {
+		store := newStore(t)
+		// the last height is always the last one its worker handles
+		require.NoError(t, store.deleteSingle(ctx, to-1, nil))
+
+		require.NoError(t, store.DeleteRange(ctx, 1, to))
+		requireTail(t, store, to)
+	})
+
+	t.Run("retry after failed OnDelete", func(t *testing.T) {
+		store := newStore(t)
+
+		errOnDelete := errors.New("on delete failed")
+		lastHandled := make(chan struct{})
+		var failed atomic.Bool
+		store.OnDelete(func(ctx context.Context, height uint64) error {
+			switch {
+			case height == to-1:
+				close(lastHandled)
+			case height == failAt && failed.CompareAndSwap(false, true):
+				// fail only once the other workers got through the rest of the range
+				select {
+				case <-lastHandled:
+					return errOnDelete
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		})
+
+		// the tail stops at the failed header, while the headers above it are deleted
+		require.ErrorIs(t, store.DeleteRange(ctx, 1, to), errOnDelete)
+		requireTail(t, store, failAt)
+		has, err := store.heightIndex.Has(ctx, to-1)
+		require.NoError(t, err)
+		require.False(t, has)
+
+		require.NoError(t, store.DeleteRange(ctx, failAt, to))
+		requireTail(t, store, to)
+		has, err = store.heightIndex.Has(ctx, failAt)
+		require.NoError(t, err)
+		require.False(t, has)
+	})
+}
+
 func TestStore_DeleteRange_Wipe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
 	t.Cleanup(cancel)
