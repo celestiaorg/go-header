@@ -120,11 +120,14 @@ func (s *Syncer[H]) networkHead(ctx context.Context) (H, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, NetworkHeadRequestTimeout)
 	defer cancel()
 
-	newHead, err := s.head.Head(ctx, header.WithTrustedHead[H](sbjHead))
+	newHead, requested, err := s.head.request(ctx, header.WithTrustedHead[H](sbjHead))
 	var verErr *header.VerifyError
 	if errors.As(err, &verErr) && verErr.SoftFailure {
 		// if we have a soft failure, try to bifurcate
 		err = s.incomingNetworkHead(ctx, newHead)
+	}
+	if requested {
+		recordRecencyRequest(ctx, s.metrics, sbjHead, newHead, err)
 	}
 	if err != nil {
 		// if we have a non-expired subjective head, but failed to get a more recent network head

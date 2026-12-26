@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync/atomic"
@@ -21,6 +22,7 @@ type metrics struct {
 
 	trustedPeersOutOfSync metric.Int64Counter
 	outdatedHeader        metric.Int64Counter
+	recencyRequests       metric.Int64Counter
 	subjectiveInit        metric.Int64Counter
 
 	bifurcations       metric.Int64Counter
@@ -34,7 +36,7 @@ type metrics struct {
 	headLagHist metric.Float64Histogram
 }
 
-func newMetrics() (*metrics, error) {
+func newMetrics(meter metric.Meter) (*metrics, error) {
 	trustedPeersOutOfSync, err := meter.Int64Counter(
 		"hdr_sync_trust_peers_out_of_sync_counter",
 		metric.WithDescription("trusted peers out of sync and gave outdated header"),
@@ -46,6 +48,16 @@ func newMetrics() (*metrics, error) {
 	outdatedHeader, err := meter.Int64Counter(
 		"hdr_sync_outdated_head_counter",
 		metric.WithDescription("tracks every time Syncer returns an outdated head"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	recencyRequests, err := meter.Int64Counter(
+		"hdr_sync_recency_request_counter",
+		metric.WithDescription(
+			"Network requests triggered by a non-recent subjective head, by outcome",
+		),
 	)
 	if err != nil {
 		return nil, err
@@ -110,6 +122,7 @@ func newMetrics() (*metrics, error) {
 	m := &metrics{
 		trustedPeersOutOfSync: trustedPeersOutOfSync,
 		outdatedHeader:        outdatedHeader,
+		recencyRequests:       recencyRequests,
 		subjectiveInit:        subjectiveInit,
 		bifurcations:          bifurcations,
 		failedBifurcations:    failedBifurcations,
@@ -217,4 +230,27 @@ func (m *metrics) Close() error {
 		return nil
 	}
 	return m.syncerReg.Unregister()
+}
+
+// recordRecencyRequest compares the result after soft-failure handling with the
+// requesting caller's original head. ErrKnownHeader also means no higher head,
+// even when the exchange returns no header alongside the error.
+func recordRecencyRequest[H header.Header[H]](
+	ctx context.Context,
+	m *metrics,
+	previous, result H,
+	err error,
+) {
+	if m == nil {
+		return
+	}
+	outcome := "no_advance"
+	switch {
+	case errors.Is(err, header.ErrKnownHeader):
+	case err != nil || result.IsZero():
+		outcome = "error"
+	case result.Height() > previous.Height():
+		outcome = "advanced"
+	}
+	m.recencyRequests.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome)))
 }

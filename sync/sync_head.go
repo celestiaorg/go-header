@@ -19,10 +19,19 @@ type syncHead[H header.Header[H]] struct {
 	resErr  error
 }
 
-func (sh *syncHead[H]) Head(ctx context.Context, opts ...header.HeadOption[H]) (head H, err error) {
+func (sh *syncHead[H]) Head(ctx context.Context, opts ...header.HeadOption[H]) (H, error) {
+	head, _, err := sh.request(ctx, opts...)
+	return head, err
+}
+
+// request reports whether this caller made the source request or joined an existing one.
+func (sh *syncHead[H]) request(
+	ctx context.Context,
+	opts ...header.HeadOption[H],
+) (head H, acquired bool, err error) {
 	sh.headMu.Lock()
 	doneCh := sh.headCh
-	acquired := doneCh == nil
+	acquired = doneCh == nil
 	if acquired {
 		doneCh = make(chan struct{})
 		sh.headCh = doneCh
@@ -49,7 +58,7 @@ func (sh *syncHead[H]) Head(ctx context.Context, opts ...header.HeadOption[H]) (
 		sh.headMu.Unlock()
 
 		close(doneCh)
-		return head, err
+		return head, acquired, err
 	}
 
 	span.AddEvent("waiting-for-ongoing-head-request")
@@ -58,9 +67,9 @@ func (sh *syncHead[H]) Head(ctx context.Context, opts ...header.HeadOption[H]) (
 		sh.headMu.Lock()
 		defer sh.headMu.Unlock()
 		head, err = sh.resHead, sh.resErr
-		return head, err
+		return head, acquired, err
 	case <-ctx.Done():
 		var zero H
-		return zero, ctx.Err()
+		return zero, false, ctx.Err()
 	}
 }
